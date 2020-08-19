@@ -26,6 +26,7 @@
 
 #include <3ds.h>
 #include <3ds/os.h>
+#include "pmdbgext.h"
 #include "menus.h"
 #include "menu.h"
 #include "draw.h"
@@ -306,8 +307,10 @@ void RosalinaMenu_TakeScreenshot(void)
     IFile file = {0};
     Result res = 0;
 
-    char filename[64];
-    char dateTimeStr[32];
+    char directory[32];
+    memset(directory, 0, sizeof directory);
+    char filename[90];
+    memset(filename, 0, sizeof filename);
 
     FS_Archive archive;
     FS_ArchiveID archiveId;
@@ -333,12 +336,68 @@ void RosalinaMenu_TakeScreenshot(void)
     Draw_GetCurrentScreenInfo(&bottomWidth, &is3d, false);
     Draw_GetCurrentScreenInfo(&topWidth, &is3d, true);
 
+    u32 seconds, minutes, hours, days, year, month;
+    u64 milliseconds = osGetTime();
+    seconds = milliseconds/1000;
+    milliseconds %= 1000;
+    minutes = seconds / 60;
+    seconds %= 60;
+    hours = minutes / 60;
+    minutes %= 60;
+    days = hours / 24;
+    hours %= 24;
+
+    year = 1900; // osGetTime starts in 1900
+
+    while(true)
+    {
+        bool leapYear = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+        u16 daysInYear = leapYear ? 366 : 365;
+        if(days >= daysInYear)
+        {
+            days -= daysInYear;
+            ++year;
+        }
+        else
+        {
+            static const u8 daysInMonth[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+            for(month = 0; month < 12; ++month)
+            {
+                u8 dim = daysInMonth[month];
+
+                if (month == 1 && leapYear)
+                    ++dim;
+
+                if (days >= dim)
+                    days -= dim;
+                else
+                    break;
+            }
+            break;
+        }
+    }
+    days++;
+    month++;
+
     res = FSUSER_OpenArchive(&archive, archiveId, fsMakePath(PATH_EMPTY, ""));
     if(R_SUCCEEDED(res))
     {
-        res = FSUSER_CreateDirectory(archive, fsMakePath(PATH_ASCII, "/luma/screenshots"), 0);
-        if((u32)res == 0xC82044BE) // directory already exists
-            res = 0;
+        strcat(directory, "/luma/screenshots");
+        char dirName[16];
+        #define CREATE_SUBDIR(length, name) do { \
+            sprintf(dirName, "/%0" #length "lu", name); \
+            strcat(directory, dirName); \
+            res = FSUSER_CreateDirectory(archive, fsMakePath(PATH_ASCII, directory), 0); \
+            if((u32)res == 0xC82044BE) /* directory already exists */ \
+                res = 0; \
+        } while(false)
+
+        CREATE_SUBDIR(4, year);
+        CREATE_SUBDIR(2, month);
+        CREATE_SUBDIR(2, days);
+
+        #undef CREATE_SUBDIR
+
         FSUSER_CloseArchive(archive);
     }
     else
@@ -347,25 +406,24 @@ void RosalinaMenu_TakeScreenshot(void)
         goto end;
     }
 
-    dateTimeToString(dateTimeStr, osGetTime(), true);
+    FS_ProgramInfo programInfo;
+    u32 unused;
+    res = PMDBG_GetCurrentAppInfo(&programInfo, &unused, &unused);
 
-    sprintf(filename, "/luma/screenshots/%s_top.bmp", dateTimeStr);
-    TRY(IFile_Open(&file, archiveId, fsMakePath(PATH_EMPTY, ""), fsMakePath(PATH_ASCII, filename), FS_OPEN_CREATE | FS_OPEN_WRITE));
-    TRY(RosalinaMenu_WriteScreenshot(&file, topWidth, true, true));
-    TRY(IFile_Close(&file));
+    #define WRITE_SCREENSHOT(screenName, screenWidth, top, left) do { \
+        sprintf(filename, "%s/%04lu-%02lu-%02lu_%02lu-%02lu-%02lu.%03llu_%016llx_" screenName ".bmp", directory, year, month, days, hours, minutes, seconds, milliseconds, programInfo.programId); \
+        TRY(IFile_Open(&file, archiveId, fsMakePath(PATH_EMPTY, ""), fsMakePath(PATH_ASCII, filename), FS_OPEN_CREATE | FS_OPEN_WRITE)); \
+        TRY(RosalinaMenu_WriteScreenshot(&file, screenWidth, top, left)); \
+        TRY(IFile_Close(&file)); \
+    } while(false)
 
-    sprintf(filename, "/luma/screenshots/%s_bot.bmp", dateTimeStr);
-    TRY(IFile_Open(&file, archiveId, fsMakePath(PATH_EMPTY, ""), fsMakePath(PATH_ASCII, filename), FS_OPEN_CREATE | FS_OPEN_WRITE));
-    TRY(RosalinaMenu_WriteScreenshot(&file, bottomWidth, false, true));
-    TRY(IFile_Close(&file));
+    WRITE_SCREENSHOT("top", topWidth, true, true);
+    WRITE_SCREENSHOT("bot", bottomWidth, false, true);
 
     if(is3d && (Draw_GetCurrentFramebufferAddress(true, true) != Draw_GetCurrentFramebufferAddress(true, false)))
-    {
-        sprintf(filename, "/luma/screenshots/%s_top_right.bmp", dateTimeStr);
-        TRY(IFile_Open(&file, archiveId, fsMakePath(PATH_EMPTY, ""), fsMakePath(PATH_ASCII, filename), FS_OPEN_CREATE | FS_OPEN_WRITE));
-        TRY(RosalinaMenu_WriteScreenshot(&file, topWidth, true, false));
-        TRY(IFile_Close(&file));
-    }
+        WRITE_SCREENSHOT("top_right", topWidth, true, false);
+
+    #undef WRITE_SCREENSHOT
 
 end:
     IFile_Close(&file);
